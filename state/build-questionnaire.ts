@@ -32,6 +32,18 @@ import {
 } from "./selectors/projections.js";
 import type { QuestionnaireState } from "./state.js";
 
+/**
+ * Fork addition — the questionnaire is a bottom-anchored overlay floating above the
+ * transcript, so an uncapped height budget lets a tall questionnaire (long descriptions,
+ * several tabs, previews) render at full terminal height and hide the chat behind it
+ * completely — wheel/scroll pass-through then has no visible window. Cap the dialog's
+ * render budget so a transcript strip always stays visible above the overlay; taller
+ * content scrolls inside the dialog's existing overflow window instead of growing.
+ */
+const DIALOG_HEIGHT_RATIO = 0.7;
+/** Floor keeping the dialog usable (chrome + a few scroll rows) on tiny terminals. */
+const MIN_DIALOG_ROWS = 12;
+
 export interface QuestionnaireBuildConfig {
 	tui: TUI;
 	theme: Theme;
@@ -123,7 +135,10 @@ class QuestionnaireBuilder {
 	private readonly notesInput: Editor;
 	private readonly inlineInput: Editor;
 	private readonly getTerminalWidth = () => this.tui.terminal.columns;
-	private readonly getTerminalRows = () => this.tui.terminal.rows;
+	private readonly getTerminalRows = () => {
+		const rows = this.tui.terminal.rows;
+		return Math.min(rows, Math.max(MIN_DIALOG_ROWS, Math.floor(rows * DIALOG_HEIGHT_RATIO)));
+	};
 
 	constructor(config: QuestionnaireBuildConfig) {
 		this.tui = config.tui;

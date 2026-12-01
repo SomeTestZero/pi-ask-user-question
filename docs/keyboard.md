@@ -78,9 +78,10 @@ and anything bound to `tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPag
 `lineUp`, `lineDown`, `top`, `bottom` (with Pi's page math and `Alt`-wheel fast scroll).
 The dialog keeps every key it uses itself; while a `Type something.` draft or a notes
 editor is open, the text editor keeps its keystrokes and only the wheel scrolls the
-transcript. A full-height dialog that clips its own rows still scrolls internally by
-moving focus. If you want the dialog gone entirely, `Ctrl+]` collapse mode (below) is
-the heavier hammer.
+transcript. The dialog caps its height at roughly 70% of the terminal (never below
+12 rows), so a strip of chat always stays visible above it; content taller than the
+cap scrolls inside the dialog by moving focus. If you want the dialog gone entirely,
+`Ctrl+]` collapse mode (below) is the heavier hammer.
 
 ## Collapse mode
 

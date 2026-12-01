@@ -124,7 +124,11 @@ export interface DialogConfig {
 	getBodyHeight: (width: number) => number;
 	/** Body height of the CURRENTLY active tab/option. The chrome subtracts this from `getBodyHeight` to absorb the residual OUTSIDE the bordered region. */
 	getCurrentBodyHeight: (width: number) => number;
-	/** Terminal height getter. Mirrors `getTerminalWidth` — reads `tui.terminal.rows` at render time. */
+	/**
+	 * Height budget for the dialog at render time. Production wiring caps it below
+	 * `tui.terminal.rows` so a transcript strip stays visible above the overlay;
+	 * tests may pass raw terminal rows.
+	 */
 	getTerminalRows: () => number;
 	/**
 	 * Resolved collapse/expand key spec (`resolveCollapseKey` output: `"ctrl+]"`,

@@ -20,6 +20,12 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   active, viewport keys stay with the editor. While collapsed, the wheel is left to
   pi's native scrolling; `Ctrl+]` collapse mode is unchanged. No new chrome and no new
   configuration.
+- **A tall dialog could cover the entire terminal, hiding the chat behind it.** The
+  overlay's height budget was the full terminal height, so long questionnaires rendered
+  full-screen and wheel/scroll pass-through had no visible window. The dialog now caps
+  its height at 70% of the terminal (minimum 12 rows on tiny terminals), always leaving
+  a transcript strip visible above it; taller content scrolls inside the dialog's
+  existing overflow window. `Ctrl+]` collapse mode is unchanged.
 
 ## [2.12.1] — fork release
 

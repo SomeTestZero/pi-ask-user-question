@@ -390,3 +390,45 @@ describe("QuestionnaireSession — collapsed row with collapseKey 'off'", () => 
 		expect(collapsed[0]).not.toContain("Off");
 	});
 });
+
+describe("QuestionnaireSession — dialog height cap reserves a transcript strip", () => {
+	// The overlay floats above the chat; a full-height dialog hides it entirely and
+	// wheel/scroll pass-through has no visible window. The builder caps the dialog's
+	// height budget at 70% of the terminal (floor 12 rows) so chat stays readable.
+	const tallParams: QuestionParams = {
+		questions: [
+			{
+				question: `Which?\n${"context line\n".repeat(30)}`,
+				header: "Tall",
+				options: [
+					{ label: "A", description: "long description text ".repeat(20) },
+					{ label: "B", description: "long description text ".repeat(20) },
+				],
+			},
+		],
+	};
+
+	it.each([
+		[40, 28],
+		[24, 16],
+		[50, 35],
+	])("terminal %d rows: tall dialog renders at most %d rows", (rows, cap) => {
+		const tui = { terminal: { columns: 120, rows }, requestRender: vi.fn() } as unknown as TUI;
+		const { session } = makeSession({ params: tallParams, tui });
+		const lines = session.component.render(120);
+		expect(lines.length).toBe(cap);
+		expect(lines.length).toBeLessThan(rows);
+	});
+
+	it("tiny terminals keep the full height instead of an unusable dialog", () => {
+		const tui = { terminal: { columns: 120, rows: 10 }, requestRender: vi.fn() } as unknown as TUI;
+		const { session } = makeSession({ params: tallParams, tui });
+		expect(session.component.render(120).length).toBeLessThanOrEqual(10);
+	});
+
+	it("short dialogs still size to content, not the cap", () => {
+		const tui = { terminal: { columns: 120, rows: 40 }, requestRender: vi.fn() } as unknown as TUI;
+		const { session } = makeSession({ tui });
+		expect(session.component.render(120).length).toBeLessThan(28);
+	});
+});
