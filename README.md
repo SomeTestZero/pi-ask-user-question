@@ -59,7 +59,7 @@ When the model asks several things at once, `Tab` moves between them and a Submi
 - **Compare real artifacts, not just labels** — an option can carry a markdown `preview` (ASCII mockup, code, diagram, config) that renders in a bordered box beside the option list.
 - **One interruption, not five** — up to four questions arrive in a single tabbed dialog, and the Submit tab lists your answers and names anything still blank before you commit.
 - **Notes on any answer — or on all of them** — `n` opens a multiline note editor on any question tab, and on the Submit tab it opens one global note for the whole questionnaire. Per-question notes reach the model as `user notes: <text>`, the global note as `global note: <text>`; neither marks a question answered.
-- **Read the transcript behind the dialog** — the mouse wheel and the transcript scroll keys (`PageUp`/`PageDown`, `Home`/`End`, and the `tui.altScreen.*` bindings) scroll the conversation while the dialog is up; `Ctrl+]` collapses the overlay entirely when you want it out of the way, and brings it back with your answers intact.
+- **Read the latest output while answering** — the dialog replaces the input editor instead of covering the transcript. In fullscreen mode, use the wheel or `PageUp`/`PageDown` to review the chat. `Ctrl+]` shrinks the dialog to one hint line and restores it with your answers intact.
 - **Works outside the terminal too** — in RPC and ACP hosts such as the VS Code pendant or Zed the questionnaire walks through the host's native dialogs (notes are terminal-only and do not carry over), and in non-interactive runs the tool is removed from the model's tool list instead of failing every call.
 
 ## Configuration
@@ -87,8 +87,7 @@ Without this fork, `ask_user_question` blocks the agent until a human answers �
 the keyboard mid-questionnaire and the task stalls indefinitely. With auto-advance:
 
 - After `timeout.minutes` (default 5) with no input, the dialog completes itself through Pi's
-  normal completion path (the overlay is disposed cleanly — no orphaned UI) and the agent
-  continues.
+  normal completion path, restoring the editor so the agent can continue.
 - The tool result is explicitly labelled `AUTO-ADVANCED`, every auto-selected answer carries
   `user notes: auto-selected after <n> minutes timeout (unattended run)`, and the text tells
   the model to *treat the choices as defaults*, so automatic picks are never mistaken for

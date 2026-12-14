@@ -1,5 +1,5 @@
 import { DynamicBorder, type Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, Container, type Editor, Spacer } from "@earendil-works/pi-tui";
+import { type Component, CURSOR_MARKER, type Editor, truncateToWidth } from "@earendil-works/pi-tui";
 import { DEFAULT_COLLAPSE_KEY, formatKeySpecForDisplay } from "../config.js";
 import type { QuestionnaireState } from "../state/state.js";
 import type { QuestionData } from "../tool/types.js";
@@ -61,45 +61,20 @@ const OVERFLOW_UP = "↑";
 const OVERFLOW_DOWN = "↓";
 const OVERFLOW_BOTH = "↕";
 
-/** No-overflow path: append the residual spacer rows after the footer. */
+/** Preserve a stable height across tabs without extending the scroll window. */
 function renderFitsTerminal(natural: string[], spacerRows: number): string[] {
 	return spacerRows > 0 ? [...natural, ...Array<string>(spacerRows).fill("")] : natural;
 }
 
-/** Terminal too small for any middle content — show just chrome, hard-clamped to termRows. */
-function renderChromeOnly(natural: string[], topFixed: number, bottomFixed: number, termRows: number): string[] {
-	const chromeOnly = [...natural.slice(0, topFixed), ...natural.slice(natural.length - bottomFixed)];
-	return chromeOnly.length > termRows ? chromeOnly.slice(0, termRows) : chromeOnly;
-}
-
-/** Scroll window start, centered on the focused option; top-anchored when there is no interactive focus. */
-function computeScrollStart(
-	bodyRange: [number, number] | undefined,
-	headingCount: number,
-	availableMiddle: number,
-	middleRows: number,
-): number {
-	if (!bodyRange) return 0;
-	const focusedRowInMiddle = headingCount + bodyRange[0];
-	const focusedHeight = bodyRange[1] - bodyRange[0];
-	// Center the focused item vertically in the available middle space.
-	const idealStart = focusedRowInMiddle - Math.floor(Math.max(0, availableMiddle - focusedHeight) / 2);
-	return Math.max(0, Math.min(idealStart, middleRows - availableMiddle));
-}
-
-/** Mark the scroll window edges with overflow arrows; combined ↕ on a single-row middle. */
-function decorateOverflow(scrollableMiddle: string[], hasUp: boolean, hasDown: boolean, theme: Theme): void {
-	if (hasUp && hasDown && scrollableMiddle.length === 1) {
-		// Single-row middle: combined ↕ avoids the prior collision where ↓ overwrote ↑.
-		scrollableMiddle[0] = theme.fg("dim", OVERFLOW_BOTH);
-		return;
-	}
-	if (hasUp && scrollableMiddle.length > 0) {
-		scrollableMiddle[0] = theme.fg("dim", OVERFLOW_UP);
-	}
-	if (hasDown && scrollableMiddle.length > 0) {
-		scrollableMiddle[scrollableMiddle.length - 1] = theme.fg("dim", OVERFLOW_DOWN);
-	}
+/** Scroll just the content, never the question or the submit controls. */
+function contentWindow(lines: string[], height: number, focus: [number, number] | undefined) {
+	const [first, end] = focus ?? [0, 1];
+	const padding = Math.floor(Math.max(0, height - (end - first)) / 2);
+	const start = Math.max(0, Math.min(first - padding, lines.length - height));
+	const up = start > 0;
+	const down = start + height < lines.length;
+	const indicator = up && down ? OVERFLOW_BOTH : up ? OVERFLOW_UP : down ? OVERFLOW_DOWN : "";
+	return { visible: lines.slice(start, start + height), indicator };
 }
 
 export type DialogState = QuestionnaireState;
@@ -124,11 +99,7 @@ export interface DialogConfig {
 	getBodyHeight: (width: number) => number;
 	/** Body height of the CURRENTLY active tab/option. The chrome subtracts this from `getBodyHeight` to absorb the residual OUTSIDE the bordered region. */
 	getCurrentBodyHeight: (width: number) => number;
-	/**
-	 * Height budget for the dialog at render time. Production wiring caps it below
-	 * `tui.terminal.rows` so a transcript strip stays visible above the overlay;
-	 * tests may pass raw terminal rows.
-	 */
+	/** Live row budget within the editor dock, not the full terminal height. */
 	getTerminalRows: () => number;
 	/**
 	 * Resolved collapse/expand key spec (`resolveCollapseKey` output: `"ctrl+]"`,
@@ -194,83 +165,56 @@ export class DialogView implements StatefulView<DialogProps> {
 		const onSubmit = this.config.isMulti && state.currentTab === this.config.questions.length;
 		const strategy = onSubmit && this.submitStrategy ? this.submitStrategy : this.questionStrategy;
 
-		// Cache heading rows (avoid double construction in render and container build).
-		const headingRowCache = strategy.headingRows(state);
-		const headingCount = headingRowCache.length;
-
-		// Build container WITHOUT residual spacer — spacer handled below based on overflow.
-		const natural = this.buildContainerFromStrategy(strategy, headingRowCache).render(width);
-
-		// Fixed region sizes (deterministic from structure).
-		// TabBar.render() returns [tabLine, ""] — always 2 rows.
-		const topFixed = 1 + (this.config.isMulti && this.config.tabBar ? 2 : 0) + 1;
-		const bottomFixed = 1 + strategy.footerRowCount;
-		const middleRows = natural.length - topFixed - bottomFixed;
-
-		// Residual spacer: equalizes total height across tabs (only needed when no overflow).
-		const spacerRows = Math.max(
-			0,
-			this.config.getBodyHeight(width) +
+		const renderRows = (components: Component[]) => components.flatMap((c) => c.render(width));
+		const border = new DynamicBorder((s) => this.config.theme.fg("accent", s)).render(width)[0]!;
+		const tabs = this.config.isMulti ? this.config.tabBar?.render(width) ?? [] : [];
+		const heading = renderRows(strategy.headingRows(state));
+		const body = strategy.bodyComponent(state).render(width);
+		const notes = renderRows(strategy.midRows(state));
+		const footer = renderRows(strategy.footerRows(state));
+		const natural = [border, ...tabs, "", ...heading, ...body, "", ...notes, border, ...footer];
+		const budget = this.config.getTerminalRows();
+		if (natural.length <= budget) {
+			// Equalize tabs where possible, but never scroll because of padding alone.
+			const spacerRows =
+				this.config.getBodyHeight(width) +
 				this.maxFooterRowCount -
 				strategy.bodyHeight(width, state) -
-				strategy.footerRowCount,
-		);
-
-		const termRows = this.config.getTerminalRows();
-
-		if (natural.length + spacerRows <= termRows) {
-			return renderFitsTerminal(natural, spacerRows);
+				strategy.footerRowCount;
+			return renderFitsTerminal(natural, Math.min(spacerRows, budget - natural.length));
 		}
 
-		// OVERFLOW — apply 3-region partition with scroll-to-focus.
-		const availableMiddle = Math.max(0, termRows - topFixed - bottomFixed);
-		if (availableMiddle === 0) {
-			return renderChromeOnly(natural, topFixed, bottomFixed, termRows);
+		// Compact layout: drop decorative gaps before clipping actual content. Use
+		// rendered rows, not component counts — a Chinese prompt may wrap many times.
+		const content = [...body, ...notes];
+		const cursor = content.findIndex((line) => line.includes(CURSOR_MARKER));
+		let focus = strategy.focusedItemRowRange(width, state);
+		if (state.notesVisible) focus = [body.length, content.length];
+		if (cursor >= 0) focus = [cursor, cursor + 1];
+		// The submit picker occupies the two rows just above its hint. On a very
+		// short terminal prioritize those rows over a clipped prompt or hint.
+		if (onSubmit && !state.notesVisible && budget < 5) {
+			const picker = footer.slice(-3, -1);
+			return budget === 1 ? [picker[state.submitChoiceIndex]!] : picker;
 		}
+		if (budget < 3) return contentWindow(content, budget, focus).visible;
 
-		const scrollStart = computeScrollStart(
-			strategy.focusedItemRowRange(width, state),
-			headingCount,
-			availableMiddle,
-			middleRows,
-		);
-		const scrollableMiddle = natural.slice(topFixed + scrollStart, topFixed + scrollStart + availableMiddle);
-		decorateOverflow(
-			scrollableMiddle,
-			scrollStart > 0,
-			scrollStart + availableMiddle < middleRows,
-			this.config.theme,
-		);
-
-		const result = [
-			...natural.slice(0, topFixed),
-			...scrollableMiddle,
-			...natural.slice(natural.length - bottomFixed),
-		];
-		// Safety: never exceed terminal rows (covers the availableMiddle === 0 case
-		// where topFixed + bottomFixed > termRows).
-		return result.length > termRows ? result.slice(0, termRows) : result;
-	}
-
-	private buildContainerFromStrategy(strategy: TabContentStrategy, headingRowCache: Component[]): Container {
-		const { theme, isMulti, tabBar } = this.config;
-		const state = this.liveProps.state;
-		const container = new Container();
-		const border = () => new DynamicBorder((s) => theme.fg("accent", s));
-
-		container.addChild(border());
-		if (isMulti && tabBar) container.addChild(tabBar);
-		container.addChild(new Spacer(1));
-
-		for (const c of headingRowCache) container.addChild(c);
-		container.addChild(strategy.bodyComponent(state));
-		container.addChild(new Spacer(1));
-		for (const c of strategy.midRows(state)) container.addChild(c);
-
-		container.addChild(border());
-		for (const c of strategy.footerRows(state)) container.addChild(c);
-
-		// BodyResidualSpacer moved out of Container — handled in render().
-		return container;
+		// Both strategies start the footer with a spacer. Leave at least one row
+		// for the focused option/editor and keep the controls at the bottom.
+		const controls = footer.slice(1).slice(-(budget - 2));
+		const room = budget - 1 - controls.length;
+		const title = [...tabs.slice(0, 1), ...heading.filter((line) => line.trim())];
+		// Reserve half for navigation, but give unused rows back to long prompts.
+		const titleRows = Math.max(Math.floor(room / 2), room - Math.max(1, content.length));
+		// If only one line fits, show the question instead of its badge/tab bar.
+		if (titleRows === 1 && (tabs.length || this.config.questions[state.currentTab]?.header)) title.shift();
+		const pinned = title.slice(0, titleRows);
+		const height = room - pinned.length;
+		const { visible, indicator } = contentWindow(content, height, focus);
+		// Put arrows on the border, not in place of the first/last visible option.
+		const rule = indicator ? truncateToWidth(this.config.theme.fg("dim", indicator) + border, width, "") : border;
+		if (visible.length < height) visible.push(border);
+		const middle = this.config.isMulti ? renderFitsTerminal(visible, height - visible.length) : visible;
+		return [rule, ...pinned, ...middle, ...controls];
 	}
 }

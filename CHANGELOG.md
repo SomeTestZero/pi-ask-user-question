@@ -9,23 +9,11 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **The transcript was unscrollable while the dialog was up.** Pi's fullscreen TUI defers
-  all viewport input to a focused overlay, and the questionnaire consumed none of it — so
-  the mouse wheel and every transcript scroll key were dead while the dialog was visible.
-  The dialog now forwards what it does not use: wheel notches (via a raw terminal
-  listener, reusing pi's own wheel accelerator and `Alt`-wheel multiplier) and the
-  `tui.altScreen.pageUp` / `pageDown` / `halfPageUp` / `halfPageDown` / `lineUp` /
-  `lineDown` / `top` / `bottom` keys scroll the transcript behind the dialog. Text
-  editors keep every keystroke: while a `Type something.` draft or a notes editor is
-  active, viewport keys stay with the editor. While collapsed, the wheel is left to
-  pi's native scrolling; `Ctrl+]` collapse mode is unchanged. No new chrome and no new
-  configuration.
-- **A tall dialog could cover the entire terminal, hiding the chat behind it.** The
-  overlay's height budget was the full terminal height, so long questionnaires rendered
-  full-screen and wheel/scroll pass-through had no visible window. The dialog now caps
-  its height at 70% of the terminal (minimum 12 rows on tiny terminals), always leaving
-  a transcript strip visible above it; taller content scrolls inside the dialog's
-  existing overflow window. `Ctrl+]` collapse mode is unchanged.
+- **The questionnaire covered the latest transcript lines.** The dialog now replaces
+  the input editor, so Pi reserves space for it and handles transcript scrolling. The
+  active question is not repeated as a tool row. `Ctrl+]` collapses to a single hint and
+  preserves drafts. The height budget follows terminal resizes (60% maximum); compact
+  mode keeps the focused option or cursor visible and puts scroll indicators on the border.
 
 ## [2.12.1] — fork release
 

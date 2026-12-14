@@ -1,12 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, isKeyRepeat, matchesKey, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
-import {
-	COLLAPSE_KEY_OFF,
-	formatKeySpecForDisplay,
-	loadConfig,
-	resolveCollapseKey,
-	validateGuidanceFields,
-} from "./config.js";
+import { Spacer, Text, TruncatedText, type TUI } from "@earendil-works/pi-tui";
+import { loadConfig, resolveCollapseKey, validateGuidanceFields } from "./config.js";
 import {
 	ASK_USER_BLOCKED_EVENT,
 	ASK_USER_PROMPT_EVENT,
@@ -126,9 +120,7 @@ export const PREWARM_DELAY_MS = 2000;
 
 type SessionModule = typeof import("./state/questionnaire-session.js");
 
-type SessionRef = { current: import("./state/questionnaire-session.js").QuestionnaireSession | null };
-type OverlayHandleRef = { current: OverlayHandle | undefined };
-/** Captures pi's `done` completion callback so the unattended timeout can close the overlay. */
+/** Pi's completion callback also closes the inline dialog on unattended timeout. */
 type DoneRef = { current: ((result: QuestionnaireResult) => void) | undefined };
 
 type SessionLoad =
@@ -165,91 +157,16 @@ export async function loadQuestionnaireSession(): Promise<SessionLoad> {
 	return { ok: true, module: mod };
 }
 
-/**
- * Register the raw terminal listener that toggles collapse while the overlay is hidden.
- * Returns the remover, or undefined when the key is off / the host has no raw input hook —
- * callers derive `canReopenWhileHidden` from that.
- */
-function registerCollapseKeyListener(
-	ctx: ExtensionContext,
-	collapseKey: string,
-	sessionRef: SessionRef,
-	overlayHandleRef: OverlayHandleRef,
-): (() => void) | undefined {
-	if (collapseKey === COLLAPSE_KEY_OFF || typeof ctx.ui.onTerminalInput !== "function") return undefined;
-	let hasAnnouncedHide = false;
-	return ctx.ui.onTerminalInput((data) => {
-		const handle = overlayHandleRef.current;
-		if (!handle) return undefined;
-		// Only act while the questionnaire is hidden (its handleInput is
-		// unreachable) or actually focused. When some other overlay is on
-		// top (e.g. `/btw`), leave the keystroke to that overlay instead of
-		// toggling the questionnaire from underneath it.
-		if (!handle.isHidden() && !handle.isFocused()) return undefined;
-		if (!matchesKey(data, collapseKey as Parameters<typeof matchesKey>[1])) return undefined;
-		// Kitty-protocol terminals report press, repeat, and release separately.
-		// Toggle only on the initial press so a tap does not immediately reopen
-		// the overlay and a held key does not toggle it repeatedly.
-		if (isKeyRelease(data) || isKeyRepeat(data)) return { consume: true };
-		sessionRef.current?.toggleCollapsedExternal();
-		if (handle.isHidden() && !hasAnnouncedHide) {
-			hasAnnouncedHide = true;
-			ctx.ui.notify?.(`ask_user_question hidden — press ${formatKeySpecForDisplay(collapseKey)} to reopen`, "info");
-		}
-		return { consume: true };
-	});
-}
-
-/** SGR mouse wheel: `\x1b[<64;x;yM` (up) / `\x1b[<65;x;yM` (down); button bit 6 (64) marks the wheel, bit 3 (8) the Alt modifier. */
-const SGR_WHEEL_RE = /^\x1b\[<(\d+);(\d+);(\d+)[Mm]$/;
-
-/**
- * Register the raw terminal listener that forwards mouse-wheel notches to the
- * transcript while the dialog is visible and focused. pi's fullscreen TUI defers
- * wheel input to a focused overlay (`shouldDeferViewportInputToOverlay`) and the
- * questionnaire handles no mouse input, so without this forwarder the wheel is dead
- * over both the dialog and the transcript behind it. While the overlay is hidden
- * (collapsed) — or another overlay owns focus — the listener declines and the normal
- * wheel path (native transcript scrolling / that overlay) runs instead.
- */
-function registerWheelForwarder(
-	ctx: ExtensionContext,
-	sessionRef: SessionRef,
-	overlayHandleRef: OverlayHandleRef,
-): (() => void) | undefined {
-	if (typeof ctx.ui.onTerminalInput !== "function") return undefined;
-	return ctx.ui.onTerminalInput((data) => {
-		const handle = overlayHandleRef.current;
-		const session = sessionRef.current;
-		if (!handle || !session) return undefined;
-		if (handle.isHidden() || !handle.isFocused()) return undefined;
-		const match = SGR_WHEEL_RE.exec(data);
-		if (!match) return undefined;
-		const button = Number.parseInt(match[1]!, 10);
-		if ((button & 64) === 0) return undefined;
-		const directionBits = button & 3;
-		if (directionBits !== 0 && directionBits !== 1) return undefined;
-		const direction = directionBits === 0 ? -1 : 1;
-		return session.scrollTranscriptByWheel(direction, (button & 8) !== 0) ? { consume: true } : undefined;
-	});
-}
-
-/**
- * Build the `ctx.ui.custom` component factory: constructs the session (capturing it in
- * `sessionRef`) and exposes its component. `editInput` keeps its two dynamic imports —
- * they must stay lazy per-invocation.
- */
+/** Build a fresh inline component per invocation. Keep external editor imports lazy. */
 function makeSessionFactory(config: {
 	ctx: ExtensionContext;
 	typed: QuestionParams;
 	itemsByTab: WrappingSelectItem[][];
 	collapseKey: string;
-	canReopenWhileHidden: boolean;
-	sessionRef: SessionRef;
 	doneRef: DoneRef;
 	Session: SessionModule["QuestionnaireSession"];
 }) {
-	const { ctx, typed, itemsByTab, collapseKey, canReopenWhileHidden, sessionRef, doneRef, Session } = config;
+	const { ctx, typed, itemsByTab, collapseKey, doneRef, Session } = config;
 	return (
 		tui: TUI,
 		theme: Theme,
@@ -282,9 +199,7 @@ function makeSessionFactory(config: {
 				}
 			},
 			collapseKey,
-			canReopenWhileHidden,
 		});
-		sessionRef.current = session;
 		return session.component;
 	};
 }
@@ -367,6 +282,22 @@ export function registerAskUserQuestionTool(pi: ExtensionAPI): void {
 		promptGuidelines: guidance.promptGuidelines ?? DEFAULT_PROMPT_GUIDELINES,
 		parameters: QuestionParamsSchema,
 
+		// While the editor shows the questionnaire, even a duplicate padded tool row
+		// can push the last assistant lines out of a short viewport. Keep the full
+		// arguments available in the expanded history after the dialog closes.
+		renderShell: "self",
+		renderCall(args, theme, { isPartial, executionStarted, expanded }) {
+			if (isPartial && executionStarted) return new Spacer(0);
+			const title = theme.fg("toolTitle", theme.bold(ASK_USER_QUESTION_TOOL_NAME));
+			if (expanded && !isPartial) {
+				return new Text(title + "\n" + theme.fg("muted", JSON.stringify(args, null, 2)), 0, 0);
+			}
+			const headers = Array.isArray(args?.questions)
+				? args.questions.map((q) => q?.header).filter(Boolean).join(" · ")
+				: "";
+			return new TruncatedText(headers ? title + " " + theme.fg("muted", headers) : title);
+		},
+
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			// Line-terminator normalization runs once here, ahead of validation, so
 			// every downstream consumer — validator, TUI, RPC walker, envelope, prompt
@@ -414,29 +345,14 @@ export function registerAskUserQuestionTool(pi: ExtensionAPI): void {
 			// sentinel value `"off"` to disable the shortcut entirely.
 			const collapseKey = resolveCollapseKey(loadConfig());
 
-			// Capture the overlay handle so the session can call `setHidden()` when the
-			// user toggles collapse, and register a raw terminal input listener for the
-			// same key so the toggle still works while the overlay is hidden (pi-tui does
-			// not route input to a hidden overlay's `component.handleInput`).
-			const sessionRef: SessionRef = { current: null };
-			const overlayHandleRef: OverlayHandleRef = { current: undefined };
 			const doneRef: DoneRef = { current: undefined };
-			// Wheel forwarder first: it is unconditional (unlike the collapse listener, which
-			// is skipped when `collapseKey` is `off`) and matches only SGR wheel sequences,
-			// so it can never shadow the collapse key.
-			const removeWheelForwarder = registerWheelForwarder(ctx, sessionRef, overlayHandleRef);
-			const removeOverlayInputListener = registerCollapseKeyListener(ctx, collapseKey, sessionRef, overlayHandleRef);
-			// Hiding the overlay is only reversible through the raw listener above, so
-			// the session may emit `setHidden` only when it was actually registered;
-			// otherwise collapse falls back to the visible one-line row.
-			const canReopenWhileHidden = removeOverlayInputListener !== undefined;
 
 			emitAskUserBlockedEvent(pi, true);
 			try {
 				emitTerminalAttention();
 				// Fork addition — unattended timeout: after `timeout.ms` with no user input
 				// the dialog is completed through pi's `done` callback (which resolves
-				// ui.custom() and disposes the overlay) with the auto-selected result.
+				// ui.custom() and restores the editor) with the auto-selected result.
 				// The Promise.race below is a backstop for a factory that never ran.
 				const autoResult = timeout.enabled ? buildAutoResult(typed, timeout) : undefined;
 				let timer: ReturnType<typeof setTimeout> | undefined;
@@ -455,30 +371,10 @@ export function registerAskUserQuestionTool(pi: ExtensionAPI): void {
 				let result: QuestionnaireResult | undefined;
 				try {
 					result = await Promise.race([
+						// The default custom UI replaces the editor. Pi lays the transcript out
+						// above it and scrolls it natively instead of painting over its last lines.
 						ctx.ui.custom<QuestionnaireResult>(
-							makeSessionFactory({
-								ctx,
-								typed,
-								itemsByTab,
-								collapseKey,
-								canReopenWhileHidden,
-								sessionRef,
-								doneRef,
-								Session: QuestionnaireSession,
-							}),
-							{
-								overlay: true,
-								overlayOptions: {
-									anchor: "bottom-center",
-									width: "100%",
-									maxHeight: "100%",
-									margin: { left: 0, right: 0, bottom: 0 },
-								},
-								onHandle: (handle) => {
-									overlayHandleRef.current = handle;
-									sessionRef.current?.setOverlayHandle(handle);
-								},
-							},
+							makeSessionFactory({ ctx, typed, itemsByTab, collapseKey, doneRef, Session: QuestionnaireSession }),
 						),
 						timeoutFallback,
 					]);
@@ -496,8 +392,6 @@ export function registerAskUserQuestionTool(pi: ExtensionAPI): void {
 
 				return buildQuestionnaireResponse(result, typed);
 			} finally {
-				removeOverlayInputListener?.();
-				removeWheelForwarder?.();
 				emitAskUserBlockedEvent(pi, false);
 			}
 		},

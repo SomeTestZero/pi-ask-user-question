@@ -429,16 +429,14 @@ describe("confirmHandler — custom answer clears multiSelectChecked (mutual exc
 });
 
 describe("reduce — toggle_collapsed", () => {
-	it("flips false → true and emits set_overlay_hidden(true) so the runtime hides the overlay", () => {
-		const r = reduce(makeState(), { kind: "toggle_collapsed" }, makeCtx());
-		expect(r.state.collapsed).toBe(true);
-		expect(r.effects).toEqual([{ kind: "set_overlay_hidden", hidden: true }]);
-	});
-
-	it("flips true → false (expand round-trip) and emits set_overlay_hidden(false)", () => {
-		const r = reduce(makeState({ collapsed: true }), { kind: "toggle_collapsed" }, makeCtx());
-		expect(r.state.collapsed).toBe(false);
-		expect(r.effects).toEqual([{ kind: "set_overlay_hidden", hidden: false }]);
+	it("collapses and reopens in place without any external effects", () => {
+		const ctx = makeCtx();
+		const collapsed = reduce(makeState(), { kind: "toggle_collapsed" }, ctx);
+		expect(collapsed.state.collapsed).toBe(true);
+		expect(collapsed.effects).toEqual([]);
+		const reopened = reduce(collapsed.state, { kind: "toggle_collapsed" }, ctx);
+		expect(reopened.state.collapsed).toBe(false);
+		expect(reopened.effects).toEqual([]);
 	});
 
 	it("preserves orthogonal fields — collapse is a pure render-mode flip, never touches answers/optionIndex/notes", () => {
@@ -454,7 +452,7 @@ describe("reduce — toggle_collapsed", () => {
 		expect(r.state.notesVisible).toBe(true);
 		expect(r.state.notesDraft).toBe("in-flight");
 		expect(r.state.answers).toBe(answers);
-		expect(r.effects).toEqual([{ kind: "set_overlay_hidden", hidden: true }]);
+		expect(r.effects).toEqual([]);
 	});
 });
 

@@ -14,10 +14,6 @@ const CTRL_G = "\x07";
 const CTRL_U = "\x15";
 const SHIFT_ENTER = "\x1b\r";
 const TAB = "\t";
-const PAGE_UP = "\x1b[5~";
-const PAGE_DOWN = "\x1b[6~";
-const HOME = "\x1b[H";
-const END = "\x1b[F";
 
 const params: QuestionParams = {
 	questions: [
@@ -64,14 +60,6 @@ const keybindings = {
 				return data === CTRL_U;
 			case "app.editor.external":
 				return data === CTRL_G;
-			case "tui.altScreen.pageUp":
-				return data === PAGE_UP;
-			case "tui.altScreen.pageDown":
-				return data === PAGE_DOWN;
-			case "tui.altScreen.top":
-				return data === HOME;
-			case "tui.altScreen.bottom":
-				return data === END;
 			default:
 				return false;
 		}
@@ -97,8 +85,7 @@ function makeSession(options: SessionTestOptions = {}) {
 		done,
 		keybindings: options.keybindings ?? keybindings,
 		editInput: options.editInput ?? (async () => undefined),
-		collapseKey: "off",
-		canReopenWhileHidden: false,
+		collapseKey: "ctrl+]",
 	});
 	return { session, done };
 }
@@ -108,68 +95,33 @@ function focusCustomAnswer(session: QuestionnaireSession): void {
 	session.dispatch(DOWN);
 }
 
-function makeScrollTui() {
-	return {
-		terminal: { columns: 120, rows: 40 },
-		requestRender: vi.fn(),
-		scrollBy: vi.fn(),
-		scrollToTop: vi.fn(),
-		scrollToBottom: vi.fn(),
-	} as unknown as TUI & {
-		scrollBy: ReturnType<typeof vi.fn>;
-		scrollToTop: ReturnType<typeof vi.fn>;
-		scrollToBottom: ReturnType<typeof vi.fn>;
-	};
-}
-
-describe("QuestionnaireSession — transcript viewport pass-through", () => {
-	// pi's fullscreen TUI drops transcript-scroll input while a focused overlay is up,
-	// so the dialog must forward the keys the router ignored (page math: rows-1 viewport
-	// minus PAGE_SCROLL_OVERLAP = 40 - 1 - 4 = 35 lines per page).
-	it("forwards PageUp/PageDown to the transcript behind the dialog", () => {
-		const tui = makeScrollTui();
-		const { session } = makeSession({ tui });
-		session.dispatch(PAGE_UP);
-		expect(tui.scrollBy).toHaveBeenLastCalledWith(-35);
-		session.dispatch(PAGE_DOWN);
-		expect(tui.scrollBy).toHaveBeenLastCalledWith(35);
-	});
-
-	it("forwards Home/End as transcript top/bottom", () => {
-		const tui = makeScrollTui();
-		const { session } = makeSession({ tui });
-		session.dispatch(HOME);
-		expect(tui.scrollToTop).toHaveBeenCalledTimes(1);
-		session.dispatch(END);
-		expect(tui.scrollToBottom).toHaveBeenCalledTimes(1);
-		expect(tui.scrollBy).not.toHaveBeenCalled();
-	});
-
-	it("keeps viewport keys away from the transcript while typing a custom answer", () => {
-		const tui = makeScrollTui();
-		const { session } = makeSession({ tui });
-		focusCustomAnswer(session);
-		session.dispatch(PAGE_UP);
-		session.dispatch(HOME);
-		expect(tui.scrollBy).not.toHaveBeenCalled();
-		expect(tui.scrollToTop).not.toHaveBeenCalled();
-	});
-
-	it("scrolls via the host wheel seam and honours the Alt multiplier", () => {
-		const tui = makeScrollTui();
-		const wheelTui = tui as unknown as { wheelScroll: { next: () => number } };
-		wheelTui.wheelScroll = { next: () => 2 };
-		const { session } = makeSession({ tui });
-		expect(session.scrollTranscriptByWheel(1, false)).toBe(true);
-		expect(tui.scrollBy).toHaveBeenLastCalledWith(2);
-		expect(session.scrollTranscriptByWheel(-1, true)).toBe(true);
-		expect(tui.scrollBy).toHaveBeenLastCalledWith(-10);
-	});
-
-	it("reports failure on hosts without a transcript viewport (regular mode)", () => {
+describe("QuestionnaireSession — keyboard ownership in the editor dock", () => {
+	it("leaves transcript navigation to Pi until a text editor owns the keyboard", () => {
 		const { session } = makeSession();
-		expect(session.scrollTranscriptByWheel(1, false)).toBe(false);
-		expect(session.scrollTranscriptBy(3)).toBe(false);
+		const c = session.component;
+		expect(c.capturesViewportInput).toBe(false);
+		c.handleInput("n");
+		expect(c.capturesViewportInput).toBe(true);
+		c.handleInput(ESC);
+		expect(c.capturesViewportInput).toBe(false);
+		focusCustomAnswer(session);
+		expect(c.capturesViewportInput).toBe(true);
+	});
+
+	it("lets Pi scroll during collapse without editing the hidden draft", () => {
+		const { session, done } = makeSession();
+		focusCustomAnswer(session);
+		const c = session.component;
+		c.handleInput("keep me");
+		c.handleInput("\x1d");
+		expect(c.capturesViewportInput).toBe(false);
+		c.handleInput("x");
+		c.handleInput(ENTER);
+		expect(done).not.toHaveBeenCalled();
+		c.handleInput("\x1d");
+		expect(c.capturesViewportInput).toBe(true);
+		c.handleInput(ENTER);
+		expect(done.mock.calls[0]?.[0].answers[0]).toMatchObject({ answer: "keep me" });
 	});
 });
 
@@ -376,25 +328,7 @@ describe("QuestionnaireSession — custom-answer drafts", () => {
 	});
 });
 
-describe("QuestionnaireSession — collapsed row with collapseKey 'off'", () => {
-	it("renders the cancel-only line, never a literal 'Off to expand' (#176)", () => {
-		// The router and raw listener never collapse when off, but
-		// toggleCollapsedExternal() is a public ungated entry — the collapsed row
-		// must not advertise a disabled shortcut if a caller forces it.
-		const { session } = makeSession();
-		session.toggleCollapsedExternal();
-		const collapsed = session.component.render(120);
-		expect(collapsed).toHaveLength(1);
-		expect(collapsed[0]).toContain("Esc to cancel");
-		expect(collapsed[0]).not.toContain("to expand");
-		expect(collapsed[0]).not.toContain("Off");
-	});
-});
-
-describe("QuestionnaireSession — dialog height cap reserves a transcript strip", () => {
-	// The overlay floats above the chat; a full-height dialog hides it entirely and
-	// wheel/scroll pass-through has no visible window. The builder caps the dialog's
-	// height budget at 70% of the terminal (floor 12 rows) so chat stays readable.
+describe("QuestionnaireSession — bounded inline height", () => {
 	const tallParams: QuestionParams = {
 		questions: [
 			{
@@ -409,9 +343,9 @@ describe("QuestionnaireSession — dialog height cap reserves a transcript strip
 	};
 
 	it.each([
-		[40, 28],
-		[24, 16],
-		[50, 35],
+		[40, 24],
+		[24, 14],
+		[50, 30],
 	])("terminal %d rows: tall dialog renders at most %d rows", (rows, cap) => {
 		const tui = { terminal: { columns: 120, rows }, requestRender: vi.fn() } as unknown as TUI;
 		const { session } = makeSession({ params: tallParams, tui });
@@ -420,15 +354,28 @@ describe("QuestionnaireSession — dialog height cap reserves a transcript strip
 		expect(lines.length).toBeLessThan(rows);
 	});
 
-	it("tiny terminals keep the full height instead of an unusable dialog", () => {
-		const tui = { terminal: { columns: 120, rows: 10 }, requestRender: vi.fn() } as unknown as TUI;
+	it("recomputes the budget and keeps the focused option visible when resized", () => {
+		const terminal = { columns: 52, rows: 40 };
+		const tui = { terminal, requestRender: vi.fn() } as unknown as TUI;
 		const { session } = makeSession({ params: tallParams, tui });
-		expect(session.component.render(120).length).toBeLessThanOrEqual(10);
+		const c = session.component;
+		const render = () => c.render(terminal.columns);
+		expect(render()).toHaveLength(24);
+		terminal.rows = 10;
+		expect(render().length).toBeLessThanOrEqual(6);
+		expect(render().join("\n")).toContain("1. A");
+		c.handleInput(DOWN);
+		expect(render().join("\n")).toContain("2. B");
+		c.handleInput("n");
+		c.handleInput("note");
+		expect(render().join("\n")).toContain("note");
+		terminal.rows = 40;
+		expect(render()).toHaveLength(24);
 	});
 
 	it("short dialogs still size to content, not the cap", () => {
 		const tui = { terminal: { columns: 120, rows: 40 }, requestRender: vi.fn() } as unknown as TUI;
 		const { session } = makeSession({ tui });
-		expect(session.component.render(120).length).toBeLessThan(28);
+		expect(session.component.render(120).length).toBeLessThan(24);
 	});
 });

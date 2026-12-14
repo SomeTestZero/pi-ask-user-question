@@ -10,7 +10,7 @@ import type { QuestionAnswer, QuestionData } from "../tool/types.js";
 import type { MultiSelectView } from "./components/multi-select-view.js";
 import type { OptionListView } from "./components/option-list-view.js";
 import type { PreviewPane } from "./components/preview/preview-pane.js";
-import { SUBMIT_LABEL, SubmitPicker } from "./components/submit-picker.js";
+import { CANCEL_LABEL, SUBMIT_LABEL, SubmitPicker } from "./components/submit-picker.js";
 import type { TabBar } from "./components/tab-bar.js";
 import {
 	type DialogConfig,
@@ -222,11 +222,7 @@ describe("Dialog overflow — overflow indicators", () => {
 			makeConfig({ getTerminalRows: () => 50, getBodyHeight: () => 1, getCurrentBodyHeight: () => 1 }),
 		);
 		const lines = dlg.render(80);
-		// Overflow indicators are emitted as a row whose entire visible content is just "↑" or "↓"
-		// (theme.fg("dim", …)). The HINT line legitimately contains "↑/↓ to navigate", so this
-		// scans for indicator-only rows rather than any occurrence.
-		expect(lines.some((l) => stripAnsi(l) === "↑")).toBe(false);
-		expect(lines.some((l) => stripAnsi(l) === "↓")).toBe(false);
+		expect(stripAnsi(lines[0]!)).not.toMatch(/^[↑↓↕]/);
 	});
 
 	it("renders within terminal bounds under heavy overflow with focus at index 0", () => {
@@ -239,24 +235,24 @@ describe("Dialog overflow — overflow indicators", () => {
 });
 
 describe("Dialog overflow — minimum terminal", () => {
-	it("shows chrome only at topFixed + bottomFixed height", () => {
-		// Multi-question: topFixed = 1 + 2 + 1 = 4, bottomFixed = 1 + 2 = 3, total chrome = 7
+	it("keeps the question and body even with only seven rows", () => {
 		const dlg = makeDialog(
 			makeConfig({ getTerminalRows: () => 7, getBodyHeight: () => 20, getCurrentBodyHeight: () => 10 }),
 		);
 		const lines = dlg.render(80);
 		expect(lines.length).toBe(7);
+		expect(lines.join("\n")).toContain("Q1?");
+		expect(lines.join("\n")).toContain("<PREVIEW>");
 		expect(lines[0]).toMatch(/─/);
 		expect(lines.join("\n")).toContain(HINT_PART_NOTES);
 	});
 
-	it("clips chrome when terminal smaller than topFixed + bottomFixed", () => {
+	it("prioritizes content over chrome at five rows", () => {
 		const dlg = makeDialog(
 			makeConfig({ getTerminalRows: () => 5, getBodyHeight: () => 20, getCurrentBodyHeight: () => 10 }),
 		);
 		const lines = dlg.render(80);
-		// availableMiddle = max(0, 5 - 4 - 3) = 0 → just chrome, then clipped to termRows
-		// (bottomFixed dropped 5→3; still <0 clamp at termRows=5)
+		expect(lines.join("\n")).toContain("<PREVIEW>");
 		expect(lines.length).toBeLessThanOrEqual(5);
 	});
 });
@@ -294,11 +290,20 @@ describe("Dialog overflow — submit tab", () => {
 		expect(dlg.render(80).length).toBeLessThanOrEqual(12);
 	});
 
+	it.each([0, 1] as const)("keeps submit choice %d visible with only one available row", (submitChoiceIndex) => {
+		const state = submitState({ submitChoiceIndex });
+		const picker = new SubmitPicker(theme);
+		picker.setProps(submitPickerPropsFromState(state, true));
+		const dlg = makeDialog(makeConfig({ state, submitPicker: picker, getTerminalRows: () => 1 }));
+		const lines = dlg.render(80);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain(submitChoiceIndex === 0 ? SUBMIT_LABEL : CANCEL_LABEL);
+	});
+
 	it("top-anchors middle section (no scroll-to-focus)", () => {
 		const state = submitState();
 		const picker = new SubmitPicker(theme);
 		picker.setProps(submitPickerPropsFromState(state, true));
-		// topFixed=4, bottomFixed=1+5=6, termRows=14 → availableMiddle=4 (includes REVIEW heading rows)
 		const dlg = makeDialog(
 			makeConfig({ state, submitPicker: picker, getTerminalRows: () => 14, getBodyHeight: () => 6 }),
 		);
@@ -309,114 +314,26 @@ describe("Dialog overflow — submit tab", () => {
 	});
 });
 
-describe("Dialog overflow — indicator content", () => {
-	it("shows combined ↕ when availableMiddle === 1 with both overflow directions", () => {
-		// topFixed=4, bottomFixed=3 (footerRowCount 4→2), termRows=8 → availableMiddle=1.
-		// Body=20 rows, focus at [0,1] → focusedRowInMiddle=2, idealStart=2, scrollStart=2.
-		// hasUp=true, hasDown=true, availableMiddle===1 → combined ↕.
+describe("Dialog overflow — scroll to focus without replacing content", () => {
+	it.each([
+		[3, 8, 9, "↕"],
+		[14, 10, 13, "↕"],
+		[14, 0, 1, "↓"],
+		[14, 29, 30, "↑"],
+		[8, 2, 15, "↕"],
+	] as const)("budget %d, focus [%d, %d): shows %s on the rule", (budget, first, end, arrow) => {
+		const body = Array.from({ length: 30 }, (_, i) => `<line ${i}>`);
 		const dlg = makeDialog(
 			makeConfig({
-				getTerminalRows: () => 8,
-				getBodyHeight: () => 20,
-				getCurrentBodyHeight: () => 10,
-				previewPane: stubPreviewPane(Array(20).fill("<LINE>")),
+				getTerminalRows: () => budget,
+				previewPane: stubPreviewPane(body, () => [first, end]),
 			}),
 		);
 		const lines = dlg.render(80);
-		expect(lines.length).toBeLessThanOrEqual(8);
-		// Middle row at index topFixed=4 carries the combined glyph.
-		expect(stripAnsi(lines[4])).toBe("↕");
-		// And no separate ↑/↓ leak through.
-		expect(lines.some((l) => stripAnsi(l) === "↑")).toBe(false);
-		expect(lines.some((l) => stripAnsi(l) === "↓")).toBe(false);
-	});
-
-	it("shows individual ↑ and ↓ when availableMiddle > 1 with centering", () => {
-		// termRows=14, availableMiddle=5. focusedItemRowRange=[5,8] → focusedRowInMiddle=7,
-		// focusedHeight=3, idealStart=6 → both up and down overflow at scrollStart=6.
-		const dlg = makeDialog(
-			makeConfig({
-				getTerminalRows: () => 14,
-				getBodyHeight: () => 20,
-				getCurrentBodyHeight: () => 10,
-				previewPane: stubPreviewPane(Array(20).fill("<LINE>"), (_w: number) => [5, 8] as [number, number]),
-			}),
-		);
-		const lines = dlg.render(80);
-		expect(lines.length).toBeLessThanOrEqual(14);
-		// Top of middle region (index 4) is ↑, bottom (index 10 = 4+7-1) is ↓. At termRows=14
-		// with bottomFixed=3 (footerRowCount 4→2), availableMiddle = 14 - 4 - 3 = 7.
-		expect(stripAnsi(lines[4])).toBe("↑");
-		expect(stripAnsi(lines[10])).toBe("↓");
-		// No combined glyph when there's room for two separate indicators.
-		expect(lines.some((l) => stripAnsi(l) === "↕")).toBe(false);
-	});
-
-	it("shows only ↓ when focused item is at top (scrollStart=0)", () => {
-		// Default [0,1] range → focusedRowInMiddle=2, idealStart=0 → scrollStart=0 → only ↓.
-		const dlg = makeDialog(
-			makeConfig({
-				getTerminalRows: () => 14,
-				getBodyHeight: () => 20,
-				getCurrentBodyHeight: () => 10,
-				previewPane: stubPreviewPane(Array(20).fill("<LINE>")),
-			}),
-		);
-		const lines = dlg.render(80);
-		expect(lines.length).toBeLessThanOrEqual(14);
-		expect(lines.some((l) => stripAnsi(l) === "↑")).toBe(false);
-		expect(lines.some((l) => stripAnsi(l) === "↓")).toBe(true);
-		expect(lines.some((l) => stripAnsi(l) === "↕")).toBe(false);
-	});
-
-	it("shows only ↑ when focused item is at bottom (scrollStart pinned to max)", () => {
-		// Body=30 rows, focus at last row [29,30]. focusedRowInMiddle=31, idealStart=29,
-		// scrollStart pinned to middleRows-availableMiddle = 28. hasUp=true, hasDown=false.
-		const dlg = makeDialog(
-			makeConfig({
-				getTerminalRows: () => 14,
-				getBodyHeight: () => 30,
-				getCurrentBodyHeight: () => 30,
-				previewPane: stubPreviewPane(Array(30).fill("<LINE>"), (_w: number) => [29, 30] as [number, number]),
-			}),
-		);
-		const lines = dlg.render(80);
-		expect(lines.length).toBeLessThanOrEqual(14);
-		expect(lines.some((l) => stripAnsi(l) === "↑")).toBe(true);
-		expect(lines.some((l) => stripAnsi(l) === "↓")).toBe(false);
-		expect(lines.some((l) => stripAnsi(l) === "↕")).toBe(false);
-	});
-});
-
-describe("Dialog overflow — centering with non-trivial focusedItemRowRange", () => {
-	it("centers 3-row focused item in scroll window", () => {
-		// focusedItemRowRange=[5,8] → 3-row item, should be centered.
-		const dlg = makeDialog(
-			makeConfig({
-				getTerminalRows: () => 14,
-				getBodyHeight: () => 20,
-				getCurrentBodyHeight: () => 10,
-				previewPane: stubPreviewPane(Array(20).fill("<LINE>"), (_w: number) => [5, 8] as [number, number]),
-			}),
-		);
-		const lines = dlg.render(80);
-		expect(lines.length).toBeLessThanOrEqual(14);
-		// Focused item content should be visible in the middle region (between indicators).
-		expect(lines.slice(4, 9).some((l) => l.includes("<LINE>"))).toBe(true);
-	});
-
-	it("handles focusedHeight > availableMiddle (top-anchored fallback)", () => {
-		// focusedItemRowRange=[2,8] → focusedHeight=6 > availableMiddle=5. idealStart=4 → top-anchored.
-		const dlg = makeDialog(
-			makeConfig({
-				getTerminalRows: () => 14,
-				getBodyHeight: () => 20,
-				getCurrentBodyHeight: () => 10,
-				previewPane: stubPreviewPane(Array(20).fill("<LINE>"), (_w: number) => [2, 8] as [number, number]),
-			}),
-		);
-		const lines = dlg.render(80);
-		expect(lines.length).toBeLessThanOrEqual(14);
+		expect(lines.length).toBeLessThanOrEqual(budget);
+		expect(stripAnsi(lines[0]!)).toMatch(new RegExp(`^${arrow}─`));
+		expect(lines).toContain(body[first]);
+		if (end - first <= 3) expect(lines).toContain(body[end - 1]);
 	});
 });
 

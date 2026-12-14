@@ -1,373 +1,168 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createMockPi } from "@juicesharp/rpiv-test-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+	getKeybindings,
+	ScrollView,
+	Spacer,
+	stripTerminalSequences,
+	type Terminal,
+	Text,
+	TuiAltScreen,
+	visibleWidth,
+	VStack,
+} from "@earendil-works/pi-tui";
+import { createMockPi, makeTheme, makeTui } from "@juicesharp/rpiv-test-utils";
+import { describe, expect, it, vi } from "vitest";
 import { registerAskUserQuestionTool } from "./ask-user-question.js";
-import type { AskUserQuestionConfig } from "./config.js";
-
-/**
- * Integration tests for the raw `ctx.ui.onTerminalInput` collapse listener.
- * The factory tests drive the component `handleInput` path (the fallback when
- * no raw listener is available); these drive the listener path that pi-tui
- * needs while the overlay is hidden, using the real QuestionnaireSession via
- * the `ctx.ui.custom` factory and a fake OverlayHandle.
- */
-
-const identityTheme = {
-	fg: (_c: string, s: string) => s,
-	bg: (_c: string, s: string) => s,
-	bold: (s: string) => s,
-	strikethrough: (s: string) => s,
-};
-
-const CTRL_RBRACKET = "\x1d"; // GS byte — what legacy terminals send for Ctrl+]
-const KITTY_CTRL_RBRACKET_PRESS = "\x1b[93;5u";
-const KITTY_CTRL_RBRACKET_REPEAT = "\x1b[93;5:2u";
-const KITTY_CTRL_RBRACKET_RELEASE = "\x1b[93;5:3u";
-const ALT_O = "\x1bo"; // ESC-prefixed 'o' — legacy encoding for Alt+O
+import type { QuestionnaireSessionComponent } from "./state/questionnaire-session.js";
+import type { QuestionParamsSchema, QuestionnaireResult } from "./tool/types.js";
 
 const params = {
-	questions: [
-		{
-			question: "Pick one",
-			header: "Choice",
-			options: [{ label: "Alpha" }, { label: "Beta" }],
-		},
-	],
+	questions: [{
+		header: "Choice",
+		question: "Pick one?",
+		options: [
+			{ label: "Alpha", description: "First option" },
+			{ label: "Beta", description: "Second option" },
+		],
+	}],
 };
-
-interface FakeHandle {
-	hide(): void;
-	setHidden(hidden: boolean): void;
-	isHidden(): boolean;
-	focus(): void;
-	unfocus(): void;
-	isFocused(): boolean;
-}
-
-function makeHandle(over: { isFocused?: () => boolean } = {}): FakeHandle {
-	let hidden = false;
-	return {
-		hide: () => {},
-		focus: () => {},
-		unfocus: () => {},
-		setHidden: (h: boolean) => {
-			hidden = h;
-		},
-		isHidden: () => hidden,
-		// Mirrors pi-tui: a visible questionnaire overlay normally has focus;
-		// a hidden one never does. Overridable for the other-overlay-on-top case.
-		isFocused: over.isFocused ?? (() => !hidden),
-	};
-}
-
-type RawListener = (data: string) => { consume?: boolean } | undefined;
-type SessionComponent = { render(width: number): string[]; handleInput(data: string): void };
-
-interface FakeTui {
-	requestRender: ReturnType<typeof vi.fn>;
-	terminal: { columns: number; rows: number };
-	scrollBy: ReturnType<typeof vi.fn>;
-	scrollToTop: ReturnType<typeof vi.fn>;
-	scrollToBottom: ReturnType<typeof vi.fn>;
-	wheelScroll: { next: ReturnType<typeof vi.fn> };
-}
-
-function makeFakeTui(): FakeTui {
-	return {
-		requestRender: vi.fn(),
-		terminal: { columns: 120, rows: 24 },
-		scrollBy: vi.fn(),
-		scrollToTop: vi.fn(),
-		scrollToBottom: vi.fn(),
-		// pi-tui's WheelScrollAccelerator seam — 1 line per notch keeps assertions exact.
-		wheelScroll: { next: vi.fn(() => 1) },
-	};
-}
 
 function register() {
 	const { pi, captured } = createMockPi();
 	registerAskUserQuestionTool(pi);
-	return captured.tools.get("ask_user_question")!;
+	return captured.tools.get("ask_user_question") as unknown as ToolDefinition<typeof QuestionParamsSchema>;
 }
 
-/**
- * Fake `ctx.ui` that mimics interactive-mode wiring: `onTerminalInput` captures
- * the raw listener, `custom` runs the real factory then hands out the overlay
- * handle via `onHandle`, and `script` drives the interaction before resolving.
- */
-function driveWithListener(handle: FakeHandle, script: (done: (v: unknown) => void) => void) {
-	const notify = vi.fn();
-	const removeListener = vi.fn();
-	// `current` keeps the legacy collapse-listener semantics (the collapse listener is
-	// registered last); `listeners` exposes every registration in order — the wheel
-	// forwarder is registered first.
-	const listenerRef: { current: RawListener | undefined } = { current: undefined };
-	const listeners: RawListener[] = [];
-	const componentRef: { current: SessionComponent | undefined } = { current: undefined };
-	const tui: FakeTui = makeFakeTui();
-	const onTerminalInput = vi.fn((h: RawListener) => {
-		listenerRef.current = h;
-		listeners.push(h);
-		return removeListener;
+type Factory = (
+	tui: unknown,
+	theme: unknown,
+	kb: ReturnType<typeof getKeybindings>,
+	done: (result: QuestionnaireResult) => void,
+) => QuestionnaireSessionComponent;
+
+// Exercise the actual factory with a host that supports overlays and raw input.
+// Neither should be used: the editor dock owns focus and Pi owns scrolling.
+async function drive(run: (component: QuestionnaireSessionComponent) => void | Promise<void>, tui: unknown = makeTui()) {
+	const onTerminalInput = vi.fn();
+	const custom = vi.fn(async (factory: Factory, options?: { overlay?: boolean }) => {
+		expect(options?.overlay).not.toBe(true);
+		const component = factory(tui, makeTheme(), getKeybindings(), vi.fn());
+		await run(component);
+		return { answers: [], cancelled: true };
 	});
-	const custom = vi.fn(
-		(
-			factory: (tui: FakeTui, theme: typeof identityTheme, kb: undefined, done: (v: unknown) => void) => unknown,
-			options?: { onHandle?: (handle: FakeHandle) => void },
-		) => {
-			return new Promise((resolve) => {
-				componentRef.current = factory(tui, identityTheme, undefined, resolve) as SessionComponent;
-				options?.onHandle?.(handle);
-				script(resolve);
-			});
-		},
-	);
-	const ctx = { hasUI: true, ui: { custom, onTerminalInput, notify } } as never;
-	return { ctx, notify, onTerminalInput, removeListener, listenerRef, listeners, tui, componentRef };
+	const ctx = { hasUI: true, mode: "tui", ui: { custom, onTerminalInput } } as unknown as ExtensionContext;
+	await register().execute("test", params, undefined, undefined, ctx);
+	expect(custom).toHaveBeenCalledOnce();
+	expect(onTerminalInput).not.toHaveBeenCalled();
 }
 
-const home = process.env.HOME ?? "";
-const configDir = join(home, ".config", "rpiv-ask-user-question");
-const configPath = join(configDir, "config.json");
-
-function writeCollapseKeyConfig(collapseKey: string): void {
-	mkdirSync(configDir, { recursive: true });
-	writeFileSync(configPath, JSON.stringify({ collapseKey } satisfies AskUserQuestionConfig));
+function setCollapseKey(collapseKey: string) {
+	const dir = join(process.env.HOME!, ".config", "rpiv-ask-user-question");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "config.json"), JSON.stringify({ collapseKey }));
 }
 
-afterEach(() => {
-	if (existsSync(configPath)) rmSync(configPath);
-});
-
-describe("ask_user_question — raw terminal collapse listener", () => {
-	it("hides via OverlayHandle.setHidden, notifies once, and unhides on the second press", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, notify, removeListener, listenerRef } = driveWithListener(handle, (done) => {
-			// First press: hide + one-shot notification with the reopen key.
-			expect(listenerRef.current?.(CTRL_RBRACKET)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(true);
-			expect(notify).toHaveBeenCalledTimes(1);
-			expect(notify).toHaveBeenCalledWith(expect.stringContaining("press Ctrl+] to reopen"), "info");
-			// Second press: unhide, and the notification stays one-shot.
-			expect(listenerRef.current?.(CTRL_RBRACKET)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(false);
-			// Third round-trip re-hides without a second announcement.
-			expect(listenerRef.current?.(CTRL_RBRACKET)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(true);
-			expect(notify).toHaveBeenCalledTimes(1);
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-		// execute's finally must tear every raw listener down once the tool resolves —
-		// both the wheel forwarder and the collapse listener.
-		expect(removeListener).toHaveBeenCalledTimes(2);
-	});
-
-	it("toggles once for Kitty keyboard press, repeat, and release events", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, listenerRef } = driveWithListener(handle, (done) => {
-			expect(listenerRef.current?.(KITTY_CTRL_RBRACKET_PRESS)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(true);
-
-			// Repeat and release still belong to the collapse binding, so consume them
-			// without toggling or leaking them into the newly focused chat editor.
-			expect(listenerRef.current?.(KITTY_CTRL_RBRACKET_REPEAT)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(true);
-			expect(listenerRef.current?.(KITTY_CTRL_RBRACKET_RELEASE)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(true);
-
-			expect(listenerRef.current?.(KITTY_CTRL_RBRACKET_PRESS)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(false);
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-	});
-
-	it("ignores non-matching keys", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, notify, listenerRef } = driveWithListener(handle, (done) => {
-			expect(listenerRef.current?.("x")).toBeUndefined();
-			expect(listenerRef.current?.(ALT_O)).toBeUndefined();
-			expect(handle.isHidden()).toBe(false);
-			expect(notify).not.toHaveBeenCalled();
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-	});
-
-	it("leaves the key to another focused overlay (visible but unfocused questionnaire)", async () => {
-		const tool = register();
-		// e.g. `/btw` opened on top: the questionnaire is visible underneath but
-		// not focused — the listener must not toggle it from under the top overlay.
-		const handle = makeHandle({ isFocused: () => false });
-		const { ctx, listenerRef } = driveWithListener(handle, (done) => {
-			expect(listenerRef.current?.(CTRL_RBRACKET)).toBeUndefined();
-			expect(handle.isHidden()).toBe(false);
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-	});
-
-	it("host with an overlay handle but no raw input keeps the overlay visible on collapse (fallback row, no trap)", async () => {
-		// A host that delivers onHandle but not onTerminalInput has exactly one input
-		// path: the component's handleInput — which pi-tui does not deliver to a hidden
-		// overlay. If collapsing hid the overlay here, nothing could ever reopen it, so
-		// the session must suppress setHidden and rely on the one-line collapsed row.
-		const tool = register();
-		const handle = makeHandle();
-		const componentRef: { current: SessionComponent | undefined } = { current: undefined };
-		const custom = vi.fn(
-			(
-				factory: (
-					tui: { requestRender: () => void; terminal: { columns: number; rows: number } },
-					theme: typeof identityTheme,
-					kb: undefined,
-					done: (v: unknown) => void,
-				) => unknown,
-				options?: { onHandle?: (handle: FakeHandle) => void },
-			) => {
-				return new Promise((resolve) => {
-					componentRef.current = factory(
-						{ requestRender: vi.fn(), terminal: { columns: 120, rows: 24 } },
-						identityTheme,
-						undefined,
-						resolve,
-					) as SessionComponent;
-					options?.onHandle?.(handle);
-					componentRef.current.handleInput(CTRL_RBRACKET);
-					expect(handle.isHidden()).toBe(false);
-					const collapsed = componentRef.current.render(120);
-					expect(collapsed).toHaveLength(1);
-					expect(collapsed[0]).toContain("Ctrl+] to expand");
-					// The visible row still routes input, so the same key expands it again.
-					componentRef.current.handleInput(CTRL_RBRACKET);
-					expect(componentRef.current.render(120).length).toBeGreaterThan(1);
-					resolve({ answers: [], cancelled: true });
-				});
+describe("ask_user_question — inline dialog", () => {
+	it("keeps the transcript tail above the question and leaves paging and wheel input to Pi", async () => {
+		let send!: (data: string) => void;
+		const terminal = {
+			columns: 80,
+			rows: 24,
+			start(input: typeof send) {
+				send = input;
 			},
-		);
-		const ctx = { hasUI: true, ui: { custom } } as never;
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
+			stop() {},
+			write() {},
+			hideCursor() {},
+			showCursor() {},
+		} as unknown as Terminal;
+		const tui = new TuiAltScreen(terminal);
+		const output = new Text("earlier output\n".repeat(60) + "LAST LINE", 0, 0);
+		const chat = new ScrollView(output, { follow: "end", primary: true });
+		await drive(async (component) => {
+			// Pi's fullscreen chat viewport: a growing transcript above a fixed input dock.
+			tui.setLayoutRoot(new VStack([
+				{ component: chat, basis: 0, grow: 1, minSize: 1 },
+				component,
+				new Spacer(4), // working status, widget and footer
+			]));
+			tui.setFocus(component);
+			tui.start();
+			try {
+				const frame = () => tui.getScreenLines().map((line) => stripTerminalSequences(line).trim());
+				await vi.waitFor(() => expect(frame()).toContain("Pick one?"));
+				const tail = frame().indexOf("LAST LINE");
+				expect(tail).toBeGreaterThanOrEqual(0);
+				expect(tail).toBeLessThan(frame().indexOf("Pick one?"));
+				const top = tui.viewportTop;
+				const scrollKeys = [["\x1b[5~", "\x1b[6~"], ["\x1b[<64;10;16M", "\x1b[<65;10;16M"]] as const;
+				for (const [up, down] of scrollKeys) {
+					send(up);
+					expect(tui.viewportTop).toBeLessThan(top);
+					send(down);
+					expect(tui.viewportTop).toBe(top);
+				}
+				send("\x1d");
+				await vi.waitFor(() => expect(frame().some((line) => line.includes("to expand"))).toBe(true));
+				expect(frame().indexOf("LAST LINE")).toBeGreaterThan(tail);
+				send("\x1d");
+				await vi.waitFor(() => expect(frame()).toContain("Pick one?"));
+				expect(frame().indexOf("LAST LINE")).toBe(tail);
+			} finally {
+				tui.stop();
+			}
+		}, tui);
 	});
 
-	it("honours a configured collapseKey (alt+o toggles, ctrl+] does not)", async () => {
-		writeCollapseKeyConfig("alt+o");
+	it("does not duplicate the active question in the transcript; expanded history retains the arguments", () => {
 		const tool = register();
-		const handle = makeHandle();
-		const { ctx, listenerRef } = driveWithListener(handle, (done) => {
-			expect(listenerRef.current?.(CTRL_RBRACKET)).toBeUndefined();
-			expect(handle.isHidden()).toBe(false);
-			expect(listenerRef.current?.(ALT_O)).toEqual({ consume: true });
-			expect(handle.isHidden()).toBe(true);
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
+		expect(tool.renderShell).toBe("self");
+		const render = (isPartial: boolean, expanded: boolean) => {
+			const context = { executionStarted: true, isPartial, expanded };
+			return tool.renderCall!(params, makeTheme() as never, context as never).render(40);
+		};
+		expect(render(true, false)).toEqual([]);
+		expect(render(true, true)).toEqual([]);
+		expect(render(false, false)).toHaveLength(1);
+		expect(render(false, true).join("\n")).toContain("Second option");
 	});
 
-	it("footer hint and collapsed row name the configured collapseKey (#176)", async () => {
-		writeCollapseKeyConfig("alt+o");
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, componentRef } = driveWithListener(handle, (done) => {
-			const expanded = componentRef.current!.render(120).join("\n");
-			expect(expanded).toContain("Alt+O to collapse");
-			expect(expanded).not.toContain("Ctrl+]");
-			// Collapse via the component input path — the one-line footer must name
-			// the same key the router actually honours.
-			componentRef.current!.handleInput(ALT_O);
-			const collapsed = componentRef.current!.render(120);
-			expect(collapsed).toHaveLength(1);
-			expect(collapsed[0]).toContain("Alt+O to expand");
-			done({ answers: [], cancelled: true });
+	it("toggles only on Kitty keypress, not repeat or release, and clips the collapsed row", async () => {
+		await drive((c) => {
+			c.handleInput("\x1b[93;5u");
+			expect(c.render(120)).toHaveLength(1);
+			for (const data of ["\x1b[93;5:2u", "\x1b[93;5:3u"]) {
+				c.handleInput(data);
+				expect(c.render(120)[0]).toContain("Ctrl+] to expand");
+			}
+			expect(visibleWidth(c.render(12)[0]!)).toBeLessThanOrEqual(12);
+			c.handleInput("\x1b[93;5u");
+			expect(c.render(120).length).toBeGreaterThan(1);
 		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
 	});
 
-	it("does not register a collapse listener when collapseKey is 'off'", async () => {
-		writeCollapseKeyConfig("off");
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, onTerminalInput, listenerRef, componentRef } = driveWithListener(handle, (done) => {
-			// The footer must not advertise a collapse shortcut that cannot fire (#176).
-			const rendered = componentRef.current!.render(120).join("\n");
-			expect(rendered).not.toContain("to collapse");
-			expect(rendered).toContain("Esc to cancel");
-			// The one registered listener is the unconditional wheel forwarder; no
-			// listener may answer the collapse key.
-			expect(listenerRef.current?.(CTRL_RBRACKET)).toBeUndefined();
-			done({ answers: [], cancelled: true });
+	it("honours a configured shortcut in both directions", async () => {
+		setCollapseKey("alt+o");
+		await drive((c) => {
+			c.handleInput("\x1d");
+			const expanded = c.render(120);
+			expect(expanded.join("\n")).toContain("Alt+O to collapse");
+			c.handleInput("\x1bo");
+			expect(c.render(120)[0]).toContain("Alt+O to expand");
+			c.handleInput("\x1bo");
+			expect(c.render(120)).toEqual(expanded);
 		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-		expect(onTerminalInput).toHaveBeenCalledTimes(1);
-	});
-});
-
-describe("ask_user_question — raw terminal wheel forwarder", () => {
-	const WHEEL_UP = "\x1b[<64;10;5M";
-	const WHEEL_DOWN = "\x1b[<65;10;5M";
-	const WHEEL_DOWN_ALT = "\x1b[<73;10;5M"; // button 65 | Alt (bit 8)
-	const MOUSE_PRESS = "\x1b[<0;10;5M";
-
-	it("forwards wheel notches to the transcript while the dialog is focused", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, listeners, tui } = driveWithListener(handle, (done) => {
-			expect(listeners).toHaveLength(2); // [wheel forwarder, collapse listener]
-			expect(listeners[0]?.(WHEEL_UP)).toEqual({ consume: true });
-			expect(tui.scrollBy).toHaveBeenLastCalledWith(-1);
-			expect(listeners[0]?.(WHEEL_DOWN)).toEqual({ consume: true });
-			expect(tui.scrollBy).toHaveBeenLastCalledWith(1);
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
 	});
 
-	it("Alt+wheel uses pi's fast-scroll multiplier", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, listeners, tui } = driveWithListener(handle, (done) => {
-			expect(listeners[0]?.(WHEEL_DOWN_ALT)).toEqual({ consume: true });
-			expect(tui.scrollBy).toHaveBeenLastCalledWith(5);
-			done({ answers: [], cancelled: true });
+	it("neither advertises nor captures the shortcut when disabled", async () => {
+		setCollapseKey("off");
+		await drive((c) => {
+			c.handleInput("\x1d");
+			const lines = c.render(120);
+			expect(lines.length).toBeGreaterThan(1);
+			expect(lines.join("\n")).not.toContain("to collapse");
 		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-	});
-
-	it("declines wheel input while the overlay is hidden (collapsed) — native scrolling owns the wheel then", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, listeners, tui } = driveWithListener(handle, (done) => {
-			handle.setHidden(true);
-			expect(listeners[0]?.(WHEEL_DOWN)).toBeUndefined();
-			expect(tui.scrollBy).not.toHaveBeenCalled();
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-	});
-
-	it("declines wheel input when another overlay has focus", async () => {
-		const tool = register();
-		const handle = makeHandle({ isFocused: () => false });
-		const { ctx, listeners, tui } = driveWithListener(handle, (done) => {
-			expect(listeners[0]?.(WHEEL_DOWN)).toBeUndefined();
-			expect(tui.scrollBy).not.toHaveBeenCalled();
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
-	});
-
-	it("ignores non-wheel mouse sequences", async () => {
-		const tool = register();
-		const handle = makeHandle();
-		const { ctx, listeners, tui } = driveWithListener(handle, (done) => {
-			expect(listeners[0]?.(MOUSE_PRESS)).toBeUndefined();
-			expect(tui.scrollBy).not.toHaveBeenCalled();
-			done({ answers: [], cancelled: true });
-		});
-		await tool.execute?.("tc", params as never, undefined as never, undefined as never, ctx);
 	});
 });

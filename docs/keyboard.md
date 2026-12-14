@@ -72,31 +72,18 @@ keystrokes edit the buffer, so `n` types an `n`. Pasted line breaks are preserve
 
 ## Scrolling the transcript
 
-The dialog never blocks reading the conversation: the mouse wheel and Pi's transcript
-scroll keys pass through to the chat behind it — `PageUp` / `PageDown`, `Home` / `End`,
-and anything bound to `tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`,
-`lineUp`, `lineDown`, `top`, `bottom` (with Pi's page math and `Alt`-wheel fast scroll).
-The dialog keeps every key it uses itself; while a `Type something.` draft or a notes
-editor is open, the text editor keeps its keystrokes and only the wheel scrolls the
-transcript. The dialog caps its height at roughly 70% of the terminal (never below
-12 rows), so a strip of chat always stays visible above it; content taller than the
-cap scrolls inside the dialog by moving focus. If you want the dialog gone entirely,
-`Ctrl+]` collapse mode (below) is the heavier hammer.
+The questionnaire temporarily replaces the input editor. Pi lays out the transcript
+above it rather than drawing a popup over the most recent output. In fullscreen mode,
+use the wheel or Pi’s transcript keys (`PageUp` / `PageDown` and other `tui.altScreen.*`
+bindings) to read earlier output. While typing a custom answer or note, navigation keys
+stay with the text editor; the wheel still scrolls the transcript. In regular mode, use
+your terminal’s scrollback.
 
 ## Collapse mode
 
-`Ctrl+]` gets the dialog out of the way: the overlay is marked hidden in Pi's overlay
-stack and shrinks to a single dim hint row, so the transcript it was covering becomes
-readable and chat scrolling resumes. Press the same key to bring the questionnaire back
-with your answers intact. The first time you collapse, Pi notifies you with the key to
-press — that message names your configured key.
-
-Because Pi routes no input to a hidden overlay, the collapse key is additionally captured
-at the raw terminal level. It only acts when the questionnaire is hidden or focused, so a
-different overlay on top of it (for example `/btw`) keeps its keystrokes.
-
-While collapsed, every keystroke other than cancel is ignored, so you cannot mutate
-answers you cannot see.
+`Ctrl+]` shrinks the questionnaire to one hint row. Press it again to bring back the
+questions, draft text, notes and selections, or press `Esc` to cancel. While collapsed,
+Pi can still scroll the transcript and other typing does not change the hidden draft.
 
 The default `ctrl+]` is free in Terminal.app, iTerm2, Warp, tmux, zellij and screen. On
 keyboard layouts where `]` sits on the shifted layer — Latin American `es-AR` / `es-MX`,
@@ -110,9 +97,10 @@ and a bordered monospace preview box on the right — but only when both the ter
 the dialog pane are at least 100 columns wide. Below that, the preview stacks underneath
 the options instead.
 
-When the dialog is taller than the terminal, the body scrolls between a sticky heading and
-a sticky footer, and an overflow indicator shows which direction is clipped: `↑` for
-content above, `↓` for content below, `↕` for both.
+The dialog uses at most 60% of the current terminal height, leaving room for the
+transcript, status and footer. Long questions use a compact layout that removes extra
+spacing and follows the selected option or text cursor. The border shows whether
+content is clipped above (`↑`), below (`↓`) or in both directions (`↕`).
 
 The footer hint line adapts to context — it drops the notes hint and appends the
 `Shift+Enter` newline hint whenever a text editor has the keyboard, with `Ctrl+U` still at
